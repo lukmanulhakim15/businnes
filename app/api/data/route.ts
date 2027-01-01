@@ -3,6 +3,7 @@ import { NextResponse } from "next/server";
 import { hasSession } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 function config() {
   const url = process.env.GAS_URL?.trim();
@@ -14,7 +15,11 @@ function config() {
     );
   }
 
-  if (!/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(?:\?.*)?$/.test(url)) {
+  if (
+    !/^https:\/\/script\.google\.com\/macros\/s\/.+\/exec(?:\?.*)?$/.test(
+      url
+    )
+  ) {
     throw new Error(
       "GAS_URL tidak valid. Gunakan URL deployment Google Apps Script yang berakhiran /exec."
     );
@@ -40,7 +45,7 @@ async function parseUpstreamResponse(response: Response) {
 
     if (/<!doctype html|<html/i.test(raw)) {
       throw new Error(
-        `Google Apps Script mengembalikan HTML, bukan JSON. HTTP ${response.status}. Periksa URL deployment, izin akses Web App, dan versi deployment. Respons: ${preview || "HTML kosong"}`
+        `Google Apps Script mengembalikan HTML, bukan JSON. HTTP ${response.status}. Respons: ${preview || "HTML kosong"}`
       );
     }
 
@@ -51,7 +56,9 @@ async function parseUpstreamResponse(response: Response) {
 
   if (!response.ok) {
     const message =
-      typeof data === "object" && data !== null && "message" in data
+      typeof data === "object" &&
+      data !== null &&
+      "message" in data
         ? String(data.message)
         : `Google Apps Script gagal. HTTP ${response.status}.`;
 
@@ -61,21 +68,89 @@ async function parseUpstreamResponse(response: Response) {
   return data;
 }
 
+/**
+ * Memeriksa apakah perubahan status Booking Makeup
+ * benar-benar sudah tersimpan di Google Spreadsheet.
+ */
+async function verifyMuaLunasUpdate(
+  url: string,
+  token: string,
+  id: string
+): Promise<boolean> {
+  const target = new URL(url);
+
+  target.searchParams.set("action", "list");
+  target.searchParams.set("type", "mua");
+  target.searchParams.set("token", token);
+
+  const response = await fetch(target.toString(), {
+    method: "GET",
+    cache: "no-store",
+    redirect: "follow",
+    headers: {
+      Accept: "application/json"
+    },
+    signal: AbortSignal.timeout(30000)
+  });
+
+  const result = await parseUpstreamResponse(response);
+
+  if (
+    typeof result !== "object" ||
+    result === null ||
+    !("ok" in result) ||
+    result.ok !== true ||
+    !("data" in result) ||
+    !Array.isArray(result.data)
+  ) {
+    return false;
+  }
+
+  return result.data.some((item: unknown) => {
+    if (typeof item !== "object" || item === null) {
+      return false;
+    }
+
+    const row = item as Record<string, unknown>;
+
+    const bookingId = String(row["ID Booking"] ?? "").trim();
+    const paymentStatus = String(
+      row["Status Pembayaran"] ?? ""
+    )
+      .trim()
+      .toLowerCase();
+
+    return (
+      bookingId === id.trim() &&
+      paymentStatus === "lunas"
+    );
+  });
+}
+
 export async function GET(request: Request) {
   if (!(await hasSession())) {
     return NextResponse.json(
-      { ok: false, message: "Sesi berakhir. Silakan login kembali." },
+      {
+        ok: false,
+        message: "Sesi berakhir. Silakan login kembali."
+      },
       { status: 401 }
     );
   }
 
   try {
     const { url, token } = config();
+
     const incoming = new URL(request.url);
-    const action = incoming.searchParams.get("action") || "dashboard";
-    const type = incoming.searchParams.get("type") || "";
+
+    const action =
+      incoming.searchParams.get("action") || "dashboard";
+
+    const type =
+      incoming.searchParams.get("type") || "";
 
     const target = new URL(url);
+
     target.searchParams.set("action", action);
     target.searchParams.set("token", token);
 
@@ -89,7 +164,8 @@ export async function GET(request: Request) {
       redirect: "follow",
       headers: {
         Accept: "application/json"
-      }
+      },
+      signal: AbortSignal.timeout(30000)
     });
 
     const data = await parseUpstreamResponse(upstream);
@@ -114,7 +190,10 @@ export async function GET(request: Request) {
 export async function POST(request: Request) {
   if (!(await hasSession())) {
     return NextResponse.json(
-      { ok: false, message: "Sesi berakhir. Silakan login kembali." },
+      {
+        ok: false,
+        message: "Sesi berakhir. Silakan login kembali."
+      },
       { status: 401 }
     );
   }
@@ -128,7 +207,10 @@ export async function POST(request: Request) {
       body = await request.json();
     } catch {
       return NextResponse.json(
-        { ok: false, message: "Format permintaan tidak valid." },
+        {
+          ok: false,
+          message: "Format permintaan tidak valid."
+        },
         { status: 400 }
       );
     }
@@ -144,12 +226,68 @@ export async function POST(request: Request) {
         token
       }),
       cache: "no-store",
-      redirect: "follow"
+      redirect: "follow",
+      signal: AbortSignal.timeout(30000)
     });
 
-    const data = await parseUpstreamResponse(upstream);
+    try {
+      const data = await parseUpstreamResponse(upstream);
 
-    return NextResponse.json(data);
+      return NextResponse.json(data);
+    } catch (upstreamError) {
+      /**
+       * Penanganan khusus update Booking Makeup menjadi Lunas.
+       * Google terkadang mengembalikan HTML meskipun perubahan
+       * sudah berhasil ditulis ke Spreadsheet.
+       */
+      const updateData =
+        typeof body.data === "object" &&
+        body.data !== null
+          ? (body.data as Record<string, unknown>)
+          : {};
+
+      const isMuaLunasUpdate =
+        body.action === "update" &&
+        body.type === "mua" &&
+        typeof body.id === "string" &&
+        String(
+          updateData["Status Pembayaran"] ?? ""
+        )
+          .trim()
+          .toLowerCase() === "lunas";
+
+      if (isMuaLunasUpdate) {
+        try {
+          const verified = await verifyMuaLunasUpdate(
+            url,
+            token,
+            body.id as string
+          );
+
+          if (verified) {
+            console.log(
+              "[API DATA POST] Booking Makeup berhasil diverifikasi:",
+              body.id
+            );
+
+            return NextResponse.json({
+              ok: true,
+              data: {
+                id: body.id,
+                verified: true
+              }
+            });
+          }
+        } catch (verifyError) {
+          console.error(
+            "[VERIFY MUA UPDATE]",
+            verifyError
+          );
+        }
+      }
+
+      throw upstreamError;
+    }
   } catch (error) {
     console.error("[API DATA POST]", error);
 
