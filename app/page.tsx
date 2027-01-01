@@ -5,6 +5,28 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 type Kind = "kebaya" | "mua";
 type Page = "dashboard" | "kebaya" | "mua" | "pemasukan" | "pengeluaran";
 type Row = Record<string, string>;
+type ApiResult = { ok?: boolean; message?: string; data?: any };
+
+/** Membaca respons API dengan aman. Jika server mengirim HTML (misalnya halaman login Google),
+ * tampilkan pesan yang bisa ditindaklanjuti, bukan error JSON "Unexpected token <". */
+async function readApiResponse(response: Response): Promise<ApiResult> {
+  const raw = await response.text();
+  let result: ApiResult;
+  try {
+    result = JSON.parse(raw) as ApiResult;
+  } catch {
+    const preview = raw.replace(/\s+/g, " ").slice(0, 220);
+    const contentType = response.headers.get("content-type") || "tidak diketahui";
+    if (/^\s*<!doctype html|^\s*<html/i.test(raw) || contentType.includes("text/html")) {
+      throw new Error(`Server mengembalikan halaman HTML, bukan JSON (HTTP ${response.status}). Periksa URL/izin deployment Google Apps Script dan pastikan Web App dapat diakses oleh Anyone. Respons: ${preview}`);
+    }
+    throw new Error(`Respons server bukan JSON yang valid (HTTP ${response.status}). Content-Type: ${contentType}. Respons: ${preview}`);
+  }
+  if (!response.ok) {
+    throw new Error(result.message || `Permintaan gagal (HTTP ${response.status}).`);
+  }
+  return result;
+}
 type Dashboard = { kebaya: Row[]; mua: Row[]; kas: Row[] };
 
 type CashEntry = {
@@ -212,7 +234,7 @@ export default function Home() {
     try {
       const res = await fetch("/api/data?action=dashboard", { cache: "no-store" });
       if (res.status === 401) { setLoggedIn(false); return; }
-      const json = await res.json();
+      const json = await readApiResponse(res);
       if (!json.ok) throw new Error(json.message || "Tidak dapat memuat data.");
       setData({
         kebaya: json.data.kebaya || [],
@@ -404,10 +426,14 @@ export default function Home() {
 
   async function login(e: React.FormEvent) {
     e.preventDefault(); setLoginError("");
-    const res = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
-    const json = await res.json();
-    if (!json.ok) { setLoginError(json.message || "Login gagal."); return; }
-    setLoggedIn(true); setPassword("");
+    try {
+      const res = await fetch("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username, password }) });
+      const json = await readApiResponse(res);
+      if (!json.ok) { setLoginError(json.message || "Login gagal."); return; }
+      setLoggedIn(true); setPassword("");
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : "Login gagal. Periksa koneksi server.");
+    }
   }
   async function logout() {
     await fetch("/api/auth/logout", { method: "POST" });
@@ -434,7 +460,7 @@ export default function Home() {
       const dp = Number(moneyNumber(payload.DP || ""));
       payload.Sisa = String(Math.max(0, total - dp));
       const res = await fetch("/api/data", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: editing ? "update" : "create", type: kind, id: editing?.[kind === "kebaya" ? "ID Sewa" : "ID Booking"], data: payload }) });
-      const json = await res.json();
+      const json = await readApiResponse(res);
       if (!json.ok) throw new Error(json.message || "Gagal menyimpan.");
       setModal(false); setToast(editing ? "Data berhasil diperbarui." : "Data berhasil ditambahkan.");
       await load();
@@ -444,10 +470,12 @@ export default function Home() {
   async function remove(row: Row) {
     const idKey = kind === "kebaya" ? "ID Sewa" : "ID Booking";
     if (!confirm(`Hapus transaksi ${row[idKey]}? Tindakan ini tidak dapat dibatalkan.`)) return;
-    const res = await fetch("/api/data", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "delete", type: kind, id: row[idKey] }) });
-    const json = await res.json();
-    if (!json.ok) setError(json.message || "Gagal menghapus data.");
-    else { setToast("Data berhasil dihapus."); await load(); }
+    try {
+      const res = await fetch("/api/data", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "delete", type: kind, id: row[idKey] }) });
+      const json = await readApiResponse(res);
+      if (!json.ok) throw new Error(json.message || "Gagal menghapus data.");
+      setToast("Data berhasil dihapus."); await load();
+    } catch (err) { setError(err instanceof Error ? err.message : "Gagal menghapus data."); }
   }
 
   // Pengeluaran handlers (2 form terpisah: Pengeluaran Kebaya & Pengeluaran Makeup)
@@ -502,7 +530,7 @@ export default function Home() {
           data: payload
         })
       });
-      const json = await res.json();
+      const json = await readApiResponse(res);
       if (!json.ok) throw new Error(json.message || "Gagal menyimpan pengeluaran.");
       setKasModal(false);
       setToast(editingKas ? `${jenisLabel} diperbarui.` : `${jenisLabel} berhasil dicatat.`);
@@ -513,14 +541,16 @@ export default function Home() {
   async function removeKas(row: Row) {
     const id = row["ID Kas"];
     if (!confirm(`Hapus catatan pengeluaran ${id}? Tindakan ini tidak dapat dibatalkan.`)) return;
-    const res = await fetch("/api/data", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "delete", type: "kas", id })
-    });
-    const json = await res.json();
-    if (!json.ok) setError(json.message || "Gagal menghapus pengeluaran.");
-    else { setToast("Pengeluaran berhasil dihapus."); await load(); }
+    try {
+      const res = await fetch("/api/data", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "delete", type: "kas", id })
+      });
+      const json = await readApiResponse(res);
+      if (!json.ok) throw new Error(json.message || "Gagal menghapus pengeluaran.");
+      setToast("Pengeluaran berhasil dihapus."); await load();
+    } catch (err) { setError(err instanceof Error ? err.message : "Gagal menghapus pengeluaran."); }
   }
 
   const pageTitle =
